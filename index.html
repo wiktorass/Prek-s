@@ -41,19 +41,21 @@ let workerPromise, stream, session = 0;
 
 const norm = s => s.toLowerCase().normalize('NFD').replace(/[^a-z0-9]/g, '');
 
-const workers = {};
-// Skaičiams užtenka lengvesnio anglų modelio
-function getWorker(digits) {
-  const key = digits ? 'num' : 'txt';
-  if (!workers[key]) {
-    workers[key] = (async () => {
-      const w = await Tesseract.createWorker(digits ? 'eng' : ['lit', 'eng']);
-      if (digits) await w.setParameters({ tessedit_pageseg_mode: '11' });
+const small = document.createElement('canvas');
+// Vienas greitas modelis, paruošiamas iš karto atidarius programėlę
+function getWorker() {
+  if (!workerPromise) {
+    workerPromise = (async () => {
+      const w = await Tesseract.createWorker('eng', 1, {
+        langPath: 'https://tessdata.projectnaptha.com/4.0.0_fast'
+      });
+      await w.setParameters({ tessedit_pageseg_mode: '11' });
       return w;
-    })().catch(e => { delete workers[key]; throw e; });
+    })().catch(e => { workerPromise = null; throw e; });
   }
-  return workers[key];
+  return workerPromise;
 }
+getWorker().catch(() => {});
 
 function stop() {
   session++;
@@ -82,44 +84,47 @@ function findBoxes(lines, q) {
 }
 
 async function loop(q, id) {
-  const worker = await getWorker(/^[0-9]+$/.test(q));
+  const worker = await getWorker();
   while (id === session) {
     if (!video.videoWidth) { await new Promise(r => setTimeout(r, 200)); continue; }
-    frame.width = video.videoWidth;
-    frame.height = video.videoHeight;
+    const W = video.videoWidth, H = video.videoHeight;
+    frame.width = W;
+    frame.height = H;
     frame.getContext('2d').drawImage(video, 0, 0);
-    // Skaitome tik vidurinę juostą: mažiau vaizdo, greičiau
-    const area = {
-      left: 0, top: Math.round(frame.height * 0.35),
-      width: frame.width, height: Math.round(frame.height * 0.3)
-    };
-    if (overlay.width !== frame.width || overlay.height !== frame.height) {
-      overlay.width = frame.width;
-      overlay.height = frame.height;
-    }
-    const guide = overlay.getContext('2d');
-    guide.strokeStyle = '#fff';
-    guide.lineWidth = 4;
-    guide.strokeRect(2, area.top, area.width - 4, area.height);
-    const { data } = await worker.recognize(frame, { rectangle: area });
-    if (id !== session) return;
 
-    overlay.width = frame.width;
-    overlay.height = frame.height;
+    // Skaitome tik sumažintą vidurio langelį
+    const x = W * 0.1, y = H * 0.4, cw = W * 0.8, ch = H * 0.2;
+    const k = Math.min(1, 640 / cw);
+    small.width = Math.round(cw * k);
+    small.height = Math.round(ch * k);
+    small.getContext('2d').drawImage(frame, x, y, cw, ch, 0, 0, small.width, small.height);
+
+    overlay.width = W;
+    overlay.height = H;
     const ctx = overlay.getContext('2d');
+    ctx.strokeStyle = '#fff';
+    ctx.lineWidth = 4;
+    ctx.strokeRect(x, y, cw, ch);
+
+    const t = performance.now();
+    const { data } = await worker.recognize(small);
+    if (id !== session) return;
+    const sec = ((performance.now() - t) / 1000).toFixed(1);
+
     const boxes = findBoxes(data.lines, q);
     if (boxes.length) {
-      // Parodome būtent tą kadrą, kuriame rasta, kad rėmelis sutaptų
       ctx.drawImage(frame, 0, 0);
       ctx.strokeStyle = '#00ff55';
-      ctx.lineWidth = Math.max(6, frame.width / 100);
-      for (const b of boxes) ctx.strokeRect(b.x0 - 8, b.y0 - 8, b.x1 - b.x0 + 16, b.y1 - b.y0 + 16);
-      status.textContent = '✅ Rasta!';
+      ctx.lineWidth = Math.max(6, W / 100);
+      for (const b of boxes) {
+        ctx.strokeRect(x + b.x0 / k - 8, y + b.y0 / k - 8, (b.x1 - b.x0) / k + 16, (b.y1 - b.y0) / k + 16);
+      }
+      status.textContent = '✅ Rasta! (' + sec + ' s)';
       stop();
       return;
     }
-    status.textContent = 'Ieškau… nukreipkite tekstą į baltą rėmelį';
-    await new Promise(r => setTimeout(r, 100));
+    status.textContent = 'Ieškau baltame langelyje… bandymas truko ' + sec + ' s';
+    await new Promise(r => setTimeout(r, 30));
   }
 }
 
