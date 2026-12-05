@@ -1,0 +1,141 @@
+<!doctype html>
+<html lang="lt">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-title" content="Prekių paieška">
+<title>Prekių paieška</title>
+<style>
+  body{margin:0;font-family:-apple-system,sans-serif;background:#111;color:#fff;padding:max(16px,env(safe-area-inset-top)) 16px 24px}
+  input,button{box-sizing:border-box;width:100%;font-size:18px;padding:14px;border-radius:12px;border:0;margin-top:12px}
+  button{background:#1db954;color:#000;font-weight:600}
+  button:disabled{opacity:.5}
+  #view{position:relative;margin-top:12px}
+  video,canvas{display:block;width:100%}
+  canvas{position:absolute;top:0;left:0;height:100%}
+  [hidden]{display:none!important}
+</style>
+</head>
+<body>
+<form id="start">
+  <h2>Prekių paieška</h2>
+  <input id="query" placeholder="Prekės kodas arba pavadinimas" autocomplete="off">
+  <button>Ieškoti</button>
+</form>
+
+<div id="scan" hidden>
+  <div id="status" role="status"></div>
+  <div id="view">
+    <video id="video" playsinline muted></video>
+    <canvas id="overlay"></canvas>
+  </div>
+  <button id="again" type="button">Ieškoti kito</button>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const video = $('video'), overlay = $('overlay'), status = $('status');
+const frame = document.createElement('canvas');
+let workerPromise, stream, session = 0;
+
+const norm = s => s.toLowerCase().normalize('NFD').replace(/[^a-z0-9]/g, '');
+
+function getWorker() {
+  if (!workerPromise) {
+    workerPromise = Tesseract.createWorker(['lit', 'eng'])
+      .catch(e => { workerPromise = null; throw e; });
+  }
+  return workerPromise;
+}
+
+function stop() {
+  session++;
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = null;
+}
+
+function findBoxes(lines, q) {
+  const boxes = [];
+  for (const line of lines) {
+    let text = '';
+    const parts = line.words.map(w => {
+      const from = text.length;
+      text += norm(w.text);
+      return { from, to: text.length, b: w.bbox };
+    });
+    for (let i = text.indexOf(q); i >= 0; i = text.indexOf(q, i + q.length)) {
+      const hit = parts.filter(p => p.to > i && p.from < i + q.length).map(p => p.b);
+      boxes.push({
+        x0: Math.min(...hit.map(b => b.x0)), y0: Math.min(...hit.map(b => b.y0)),
+        x1: Math.max(...hit.map(b => b.x1)), y1: Math.max(...hit.map(b => b.y1))
+      });
+    }
+  }
+  return boxes;
+}
+
+async function loop(q, id) {
+  const worker = await getWorker();
+  while (id === session) {
+    if (!video.videoWidth) { await new Promise(r => setTimeout(r, 200)); continue; }
+    frame.width = video.videoWidth;
+    frame.height = video.videoHeight;
+    frame.getContext('2d').drawImage(video, 0, 0);
+    const { data } = await worker.recognize(frame);
+    if (id !== session) return;
+
+    overlay.width = frame.width;
+    overlay.height = frame.height;
+    const ctx = overlay.getContext('2d');
+    const boxes = findBoxes(data.lines, q);
+    if (boxes.length) {
+      // Parodome būtent tą kadrą, kuriame rasta, kad rėmelis sutaptų
+      ctx.drawImage(frame, 0, 0);
+      ctx.strokeStyle = '#00ff55';
+      ctx.lineWidth = Math.max(6, frame.width / 100);
+      for (const b of boxes) ctx.strokeRect(b.x0 - 8, b.y0 - 8, b.x1 - b.x0 + 16, b.y1 - b.y0 + 16);
+      status.textContent = '✅ Rasta!';
+      stop();
+      return;
+    }
+    status.textContent = 'Ieškau… laikykite telefoną ramiai';
+    await new Promise(r => setTimeout(r, 100));
+  }
+}
+
+$('start').addEventListener('submit', async e => {
+  e.preventDefault();
+  const q = norm($('query').value);
+  if (q.length < 2) { alert('Įveskite bent 2 simbolius'); return; }
+  stop();
+  const id = session;
+  $('start').hidden = true;
+  $('scan').hidden = false;
+  overlay.getContext('2d').clearRect(0, 0, overlay.width, overlay.height);
+  status.textContent = 'Ruošiama… pirmą kartą gali užtrukti';
+  try {
+    const s = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: 'environment', width: { ideal: 1280 } }, audio: false
+    });
+    if (id !== session) { s.getTracks().forEach(t => t.stop()); return; }
+    stream = s;
+    video.srcObject = s;
+    await video.play();
+    await loop(q, id);
+  } catch (err) {
+    if (id !== session) return;
+    stop();
+    status.textContent = 'Klaida: ' + (err.message || err);
+  }
+});
+
+$('again').addEventListener('click', () => {
+  stop();
+  $('scan').hidden = true;
+  $('start').hidden = false;
+  $('query').value = '';
+});
+</script>
+</body>
+</html>
