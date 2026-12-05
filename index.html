@@ -41,12 +41,18 @@ let workerPromise, stream, session = 0;
 
 const norm = s => s.toLowerCase().normalize('NFD').replace(/[^a-z0-9]/g, '');
 
-function getWorker() {
-  if (!workerPromise) {
-    workerPromise = Tesseract.createWorker(['lit', 'eng'])
-      .catch(e => { workerPromise = null; throw e; });
+const workers = {};
+// Skaičiams užtenka lengvesnio anglų modelio
+function getWorker(digits) {
+  const key = digits ? 'num' : 'txt';
+  if (!workers[key]) {
+    workers[key] = (async () => {
+      const w = await Tesseract.createWorker(digits ? 'eng' : ['lit', 'eng']);
+      if (digits) await w.setParameters({ tessedit_pageseg_mode: '11' });
+      return w;
+    })().catch(e => { delete workers[key]; throw e; });
   }
-  return workerPromise;
+  return workers[key];
 }
 
 function stop() {
@@ -76,13 +82,26 @@ function findBoxes(lines, q) {
 }
 
 async function loop(q, id) {
-  const worker = await getWorker();
+  const worker = await getWorker(/^[0-9]+$/.test(q));
   while (id === session) {
     if (!video.videoWidth) { await new Promise(r => setTimeout(r, 200)); continue; }
     frame.width = video.videoWidth;
     frame.height = video.videoHeight;
     frame.getContext('2d').drawImage(video, 0, 0);
-    const { data } = await worker.recognize(frame);
+    // Skaitome tik vidurinę juostą: mažiau vaizdo, greičiau
+    const area = {
+      left: 0, top: Math.round(frame.height * 0.35),
+      width: frame.width, height: Math.round(frame.height * 0.3)
+    };
+    if (overlay.width !== frame.width || overlay.height !== frame.height) {
+      overlay.width = frame.width;
+      overlay.height = frame.height;
+    }
+    const guide = overlay.getContext('2d');
+    guide.strokeStyle = '#fff';
+    guide.lineWidth = 4;
+    guide.strokeRect(2, area.top, area.width - 4, area.height);
+    const { data } = await worker.recognize(frame, { rectangle: area });
     if (id !== session) return;
 
     overlay.width = frame.width;
@@ -99,7 +118,7 @@ async function loop(q, id) {
       stop();
       return;
     }
-    status.textContent = 'Ieškau… laikykite telefoną ramiai';
+    status.textContent = 'Ieškau… nukreipkite tekstą į baltą rėmelį';
     await new Promise(r => setTimeout(r, 100));
   }
 }
